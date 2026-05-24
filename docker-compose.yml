@@ -1,0 +1,44 @@
+version: "3.3"
+
+services:
+  localstack:
+    image: localstack/localstack:3.0
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=sqs,dynamodb
+      - DEFAULT_REGION=us-east-1
+    volumes:
+      - ./infra/localstack/init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh
+
+  processor:
+    build:
+      context: ./services/processor
+      dockerfile: Dockerfile
+    environment:
+      - AWS_ENDPOINT=http://localstack:4566
+      - AWS_REGION=us-east-1
+      - RAW_EVENTS_QUEUE=raw-events
+      - PROCESSED_EVENTS_QUEUE=processed-events
+      - NUM_WORKERS=5
+      - PROCESSOR_ID=processor-1
+    depends_on:
+      - localstack
+    restart: on-failure
+
+  aggregator:
+    build:
+      context: ./services/aggregator
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      - AWS_ENDPOINT=http://localstack:4566
+      - AWS_REGION=us-east-1
+      - PROCESSED_EVENTS_QUEUE=processed-events
+      - EVENTS_TABLE=events
+      - SUMMARY_TABLE=developer_summary
+      - HTTP_PORT=8080
+    depends_on:
+      - localstack
+    restart: on-failure
