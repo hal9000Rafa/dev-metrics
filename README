@@ -1,0 +1,241 @@
+# Developer Metrics Pipeline
+
+Pipeline de métricas de produtividade de desenvolvedores construído com **Go**, **SQS** e **DynamoDB** via LocalStack. 
+Sistema distribuído com dois microserviços que se comunicam exclusivamente via filas, com observabilidade via OpenTelemetry.
+
+# Fluxograma
++-----------+
+|  seed.sh  |
++-----------+
+      |
+      v
++------------------+
+|   raw-events     |
+|      (SQS)       |
++------------------+
+      |
+      v
++-----------------------------+
+|        Processor            |
+|  (valida + enriquece)       |
++-----------------------------+
+      |
+      v
++------------------+
+| processed-events |
+|      (SQS)       |
++------------------+
+      |
+      v
++-----------------------------+
+|        Aggregator           |
+|  (agrega + persiste)        |
++-----------------------------+
+      |
+      v
++------------------+      +-----------+
+|    DynamoDB      | ---> |   API     |
++------------------+      +-----------+
+
+
+❌ Erros:
+raw-events ------> raw-events-dlq
+processed-events -> processed-events-dlq
+---
+
+## Arquitetura
+
+flowchart LR
+    seed([🌱 seed.sh]) -->|publica evento| raw
+
+    subgraph SQS
+        raw[raw-events]
+        raw_dlq[raw-events-dlq]
+        processed[processed-events]
+        processed_dlq[processed-events-dlq]
+    end
+
+    subgraph Processor
+        direction TB
+        wp[Worker Pool\n5 workers]
+        val[Validação\ndomínio]
+        enrich[Enriquecimento\nprocessed_at + processor_id]
+        wp --> val --> enrich
+    end
+
+    subgraph Aggregator
+        direction TB
+        cons[Consumer]
+        agg[Agregação\nincremental]
+        api[API REST\n:8080]
+        cons --> agg
+    end
+
+    subgraph DynamoDB
+        events[(events)]
+        summary[(developer_summary\nGSI: developer_id)]
+    end
+
+    raw -->|mensagem válida| wp
+    raw -->|3 falhas| raw_dlq
+    enrich -->|evento enriquecido| processed
+    processed --> cons
+    processed -->|3 falhas| processed_dlq
+    agg -->|idempotente| events
+    agg -->|ADD atômico| summary
+    summary --> api
+    events --> api
+```
+
+---
+
+## Decisões de Design
+
+### Por que dois serviços separados?
+Separar validação/enriquecimento de agregação/persistência permite que os dois escalem independentemente. S
+Se o DynamoDB tiver um pico de latência, o Processor continua consumindo e os eventos ficam na fila — sem perda de dados.
+
+### Idempotência no Aggregator
+Usa `ConditionExpression: attribute_not_exists(event_id)` no DynamoDB. Se o mesmo `event_id` chegar duas vezes (reentrega do SQS), a segunda inserção falha silenciosamente com `ConditionalCheckFailedException` — sem duplicata, sem erro de negócio.
+
+### Race condition no developer_summary
+Usa operação `ADD` atômica do DynamoDB Update. Dois eventos do mesmo dev chegando ao mesmo tempo incrementam os contadores atomicamente, 
+sem locks de aplicação.
+
+### Média incremental de review_time
+Armazena `total_review_time` e `review_count` separados. A média é calculada na leitura (`total / count`). Isso evita o problema de recalcular a média com dados parciais.
+
+### GSI para busca por developer_id
+A tabela `events` tem um Global Secondary Index em `developer_id`. Isso garante que `GET /metrics/:developer_id` seja O(1) — sem Scan na tabela inteira.
+
+### Erros tipados: ValidationError vs erro de infra
+O Processor distingue `ValidationError` (dado inválido — não melhora com retry) de erros de infra (SQS indisponível — deve fazer retry com backoff exponencial). Dados inválidos vão para a DLQ após 3 tentativas via política de redrive do SQS.
+
+### OpenTelemetry com exporter stdout
+Cada evento processado gera um span com `event_id`, `developer_id` e `metric_type`. Em produção o exporter apontaria para Jaeger ou Datadog — aqui usamos stdout para não adicionar um container extra.
+
+---
+
+## Estrutura do Projeto
+
+```
+dev-metrics/
+├── docker-compose.yml
+├── Makefile
+├── infra/
+│   └── localstack/
+│       └── init-aws.sh          # cria filas SQS e tabelas DynamoDB
+├── scripts/
+│   └── seed.sh                  # publica 22 mensagens de teste
+└── services/
+    ├── processor/               # Serviço 1: valida e enriquece eventos
+    │   ├── Dockerfile           # multi-stage, imagem final scratch
+    │   ├── go.mod
+    │   └── internal/
+    │       ├── domain/          # RawEvent, validações, erros tipados
+    │       ├── usecase/         # ProcessEventUseCase
+    │       └── infra/
+    │           ├── config/      # variáveis de ambiente
+    │           ├── queue/       # adapter SQS (consumer + publisher)
+    │           ├── telemetry/   # OpenTelemetry
+    │           └── worker/      # worker pool concorrente
+    └── aggregator/              # Serviço 2: agrega e expõe API
+        ├── Dockerfile           # multi-stage, imagem final scratch
+        ├── go.mod
+        └── internal/
+            ├── domain/          # ProcessedEvent, DeveloperSummary
+            ├── usecase/         # AggregateEventUseCase
+            └── infra/
+                ├── api/         # handlers HTTP (net/http puro)
+                ├── config/      # variáveis de ambiente
+                ├── queue/       # adapter SQS (consumer)
+                ├── repository/  # adapter DynamoDB + GSI
+                └── telemetry/   # OpenTelemetry
+```
+
+---
+
+## Como Rodar?
+
+# Sobe tudo (LocalStack + Processor + Aggregator)
+docker-compose up --build
+
+# Em outro terminal, publica 22 mensagens de teste
+make seed
+
+# Ou sem make:
+AWS_ENDPOINT=http://localhost:4566 \
+AWS_DEFAULT_REGION=us-east-1 \
+AWS_ACCESS_KEY_ID=test \
+AWS_SECRET_ACCESS_KEY=test \
+bash scripts/seed.sh
+
+## API REST
+
+### Health check
+Bash
+curl http://localhost:8080/health
+# {"status":"ok"}
+
+### Eventos de um desenvolvedor
+Bash
+curl http://localhost:8080/metrics/dev-alice | jq .
+
+
+### Resumo agregado
+Bash
+curl http://localhost:8080/metrics/dev-alice/summary | jq .
+
+
+json
+{
+  "developer_id": "dev-alice",
+  "total_commits": 15,
+  "total_pull_requests": 2,
+  "avg_review_time_minutes": 37.5,
+  "events_processed": 5,
+  "last_activity": "2026-04-14T10:00:00Z"
+}
+
+
+### Verificar DLQ (mensagens inválidas)
+Bash
+aws --endpoint-url=http://localhost:4566 \
+    sqs get-queue-attributes \
+    --queue-url http://localhost:4566/000000000000/raw-events-dlq \
+    --attribute-names ApproximateNumberOfMessages
+
+---
+
+## Testes- Os testes cobrem validação do domínio e o usecase com publisher mockado.
+
+Bash
+# Testes unitários — sem Docker, sem AWS
+make test
+
+# Ou diretamente:
+cd services/processor && go test ./...
+cd services/aggregator && go test ./...
+
+## Variáveis de Ambiente
+
+| Variável | Padrão | Serviço |
+|----------|--------|---------|
+| `AWS_ENDPOINT` | `http://localstack:4566` | ambos |
+| `AWS_REGION` | `us-east-1` | ambos |
+| `NUM_WORKERS` | `5` | processor |
+| `PROCESSOR_ID` | `processor-1` | processor |
+| `RAW_EVENTS_QUEUE` | `raw-events` | processor |
+| `PROCESSED_EVENTS_QUEUE` | `processed-events` | ambos |
+| `EVENTS_TABLE` | `events` | aggregator |
+| `SUMMARY_TABLE` | `developer_summary` | aggregator |
+| `HTTP_PORT` | `8080` | aggregator |
+
+---
+
+## Seed de Dados
+
+O script `scripts/seed.sh` publica 22 mensagens incluindo:
+- **17 válidas** — 5 desenvolvedores (`dev-alice`, `dev-bob`, `dev-carol`, `dev-dave`, `dev-eve`) com os 3 tipos de métrica
+- **3 inválidas** — event_id não UUID, metric_type desconhecido, value negativo → vão para DLQ
+- **2 duplicadas** — mesmo `event_id` de alice e bob → Aggregator ignora silenciosamente
